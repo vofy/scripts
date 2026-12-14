@@ -2,7 +2,7 @@
 
 Google Drive or OneDrive on Linux with rclone, in one of two modes:
 
-- **stream** (default): the drive appears as a folder (`~/GoogleDrive`, `~/OneDrive`). Files download when opened and stay cached.
+- **stream** (default): the drive appears as a folder (`~/GoogleDrive`, `~/OneDrive`). Files download when opened and stay cached. An icon in the top bar shows whether your changes are uploaded.
 - **mirror**: a full local copy that works offline, synced both ways every 5 minutes.
 
 ## Setup
@@ -24,6 +24,7 @@ Settings can also be passed as options (after `bash -s --` when piped):
 | `--path DIR` | `~/GoogleDrive` / `~/OneDrive` |
 | `--remote-path PATH` (sync one folder only) | `/` (whole drive) |
 | `--cache-size SIZE` (stream) | `20G` |
+| `--no-tray` (stream: no [upload status icon](#upload-status-icon-stream)) | icon on |
 | `--interval TIME` (mirror) | `5min` |
 | `--client-id ID --client-secret S` | required for Google Drive |
 | `--token JSON` | for machines without a browser, see below |
@@ -67,6 +68,12 @@ On a computer with a browser and rclone, run `rclone authorize drive "CLIENT_ID"
 
 For stream mode, also keep your services running after logout: `sudo loginctl enable-linger $USER`.
 
+### Upload status icon (stream)
+
+In stream mode, saved changes upload in the background after a few seconds. An icon in the top bar shows how far along that is: a cloud when everything is uploaded, circling arrows with the number of files while uploading, and a warning sign when uploads fail. Its menu lists the files still to upload (click one to show it in the file manager) and opens the drive folder and the log.
+
+KDE shows the icon as is. GNOME needs the [AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/); the script installs and turns it on. If it asks you to, log out and back in, then turn it on in the Extensions app.
+
 ## Uninstall
 
 Each setup has a name, shown when it's set up: `gdrive` or `onedrive` unless you picked one with `--name`.
@@ -88,6 +95,8 @@ The commands use the setup named `gdrive`; replace it with yours (e.g. `onedrive
 systemctl --user status rclone-gdrive            # is it mounted?
 systemctl --user restart rclone-gdrive           # remount
 tail -f ~/.cache/rclone/gdrive-mount.log
+systemctl --user status rclone-gdrive-tray       # the upload status icon
+rclone rc --unix-socket $XDG_RUNTIME_DIR/rclone-gdrive.sock vfs/queue   # files still to upload
 
 # mirror
 systemctl --user list-timers rclone-gdrive-bisync.timer   # next sync
@@ -104,6 +113,7 @@ rclone about gdrive:                             # can rclone reach the drive?
 | `Time may be set wrong`, sign-in errors | See **Clock** below |
 | stream: `directory not empty` | The mount folder must be empty. Move its files out or use another `--path` |
 | stream: `Transport endpoint is not connected` | `fusermount3 -uz ~/GoogleDrive; systemctl --user restart rclone-gdrive` |
+| stream: no icon in the top bar | GNOME: turn on *AppIndicator and KStatusNotifierItem Support* in the Extensions app. Then `systemctl --user restart rclone-gdrive-tray` |
 | mirror: `must run --resync` | Rerun the script; its first sync does the resync (also needed after editing `~/.config/rclone/gdrive-bisync-filters.txt`) |
 | mirror: `too many deletes` | Safety stop: over half the files would be deleted. If that's intended, run the `ExecStart` command from `systemctl --user cat rclone-gdrive-bisync.service` once with `--force` added |
 | mirror: files named `*.conflict1` | The file changed on both sides. The newer copy keeps the name; check the other one and delete it |

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Set up Google Drive or OneDrive on Linux with rclone, like the Windows clients:
 #   stream - the drive appears as a folder, files download when opened (rclone mount, systemd service)
+#            and an icon in the top bar shows the uploads still to do (rclone-tray.py)
 #   mirror - full two-way local copy that works offline (rclone bisync, systemd timer)
 #
 # Asks for every setting not given as an option; -y takes the defaults.
@@ -45,11 +46,13 @@ BISYNC_FILTERS='- .~lock.*#
 
 UNIT_DIR=$HOME/.config/systemd/user
 LOG_DIR=$HOME/.cache/rclone
+TRAY_DIR=$HOME/.local/share/rclone-cloud-storage
+TRAY_URL=https://raw.githubusercontent.com/vofy/scripts/main/rclone-tray.py
 CLIENT_ID_DOC=https://github.com/vofy/scripts/blob/main/doc/rclone-cloud-storage.md#own-google-client-id-do-this-for-google-drive
 
 # ---------------------------------------------------------------- options
 PROVIDER="" MODE="" REMOTE="" REMOTE_PATH="" LOCAL_DIR="" CACHE_SIZE="" INTERVAL=""
-CLIENT_ID="" CLIENT_SECRET="" TOKEN="" UNINSTALL=0 ASSUME_YES=0
+CLIENT_ID="" CLIENT_SECRET="" TOKEN="" UNINSTALL=0 ASSUME_YES=0 TRAY=1
 
 usage() {
     cat <<EOF
@@ -62,6 +65,7 @@ Anything not given is asked for.
   --path DIR                  Local folder                  (default: ~/GoogleDrive or ~/OneDrive)
   --remote-path PATH          Only this folder of the drive (default: whole drive)
   --cache-size SIZE           stream: max local cache       (default: $CACHE_SIZE_DEFAULT)
+  --no-tray                   stream: no upload status icon in the top bar
   --interval TIME             mirror: time between syncs    (default: $INTERVAL_DEFAULT)
   --client-id ID              Your own OAuth client ID, required for Google Drive:
   --client-secret SECRET        $CLIENT_ID_DOC
@@ -100,6 +104,16 @@ install_pkgs() {
     elif command -v apt-get >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y "$@"
     elif command -v pacman  >/dev/null; then sudo pacman -S --needed --noconfirm "$@"
     elif command -v zypper  >/dev/null; then sudo zypper install -y "$@"
+    else return 1
+    fi
+}
+
+# install_pkg DNF APT PACMAN ZYPPER: one package that each package manager names differently.
+install_pkg() {
+    if   command -v dnf     >/dev/null; then install_pkgs "$1"
+    elif command -v apt-get >/dev/null; then install_pkgs "$2"
+    elif command -v pacman  >/dev/null; then install_pkgs "$3"
+    elif command -v zypper  >/dev/null; then install_pkgs "$4"
     else return 1
     fi
 }
@@ -222,11 +236,85 @@ EOF
     systemctl --user restart "$STREAM_UNIT"
     sleep 2
     systemctl --user is-active --quiet "$STREAM_UNIT" || die "Mount failed: journalctl --user -u $STREAM_UNIT"
+
+    if [[ $TRAY -eq 0 ]]; then
+        remove_tray "$REMOTE"
+    elif [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] || systemctl --user -q is-active graphical-session.target 2>/dev/null; then
+        setup_tray
+    fi
+}
+
+# stream: the icon reads the mount's socket and runs while you're logged in to the desktop.
+setup_tray() {
+    local tray=$TRAY_DIR/rclone-tray.py src=${BASH_SOURCE[0]:-} unit=$UNIT_DIR/rclone-$REMOTE-tray.service
+    if ! python3 -c 'import gi' 2>/dev/null; then
+        info "Installing PyGObject for the status icon"
+        install_pkg python3-gobject python3-gi python-gobject python3-gobject \
+            || { warn "Install PyGObject (python3-gobject) for the status icon; skipping it."; return 0; }
+    fi
+    mkdir -p "$TRAY_DIR"
+    # Next to this script when it runs from a file, otherwise (curl | bash) from GitHub.
+    if [[ -f $src && -f $(dirname -- "$src")/rclone-tray.py ]]; then
+        install -m 755 "$(dirname -- "$src")/rclone-tray.py" "$tray"
+    else
+        command -v curl >/dev/null || install_pkgs curl
+        if ! { curl -fsSL "$TRAY_URL" -o "$tray.tmp" && chmod 755 "$tray.tmp" && mv "$tray.tmp" "$tray"; }; then
+            rm -f "$tray.tmp"
+            warn "Can't download $TRAY_URL; skipping the status icon."
+            return 0
+        fi
+    fi
+
+    # GNOME shows such icons only with the AppIndicator extension (Ubuntu ships its own).
+    local ext=appindicatorsupport@rgcjonas.gmail.com
+    if [[ ${XDG_CURRENT_DESKTOP:-} == *GNOME* ]] && command -v gnome-extensions >/dev/null \
+        && ! gnome-extensions list --enabled 2>/dev/null | grep -qx -e "$ext" -e ubuntu-appindicators@ubuntu.com; then
+        gnome-extensions list 2>/dev/null | grep -qx "$ext" \
+            || install_pkgs gnome-shell-extension-appindicator || true
+        gnome-extensions enable "$ext" 2>/dev/null \
+            || warn "Log out and back in, then turn on 'AppIndicator and KStatusNotifierItem Support' in the Extensions app to see the status icon."
+    fi
+
+    info "Writing $unit"
+    cat > "$unit" <<EOF
+[Unit]
+Description=$NAME upload status in the top bar
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=$(command -v python3) -I "$tray"$(unit_args --socket "%t/rclone-$REMOTE.sock" --name "$NAME" \
+    --dir "$LOCAL_DIR" --log "$LOG_DIR/$REMOTE-mount.log" --unit "$STREAM_UNIT")
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+    systemctl --user daemon-reload
+    systemctl --user enable "rclone-$REMOTE-tray.service"
+    systemctl --user restart "rclone-$REMOTE-tray.service"
+}
+
+# remove_tray NAME: removes the status icon of setup NAME, and the icon program with the last one.
+# Only a unit that runs rclone-tray.py is one: rclone-NAME-tray.service could be another setup's mount.
+remove_tray() {
+    local unit=$UNIT_DIR/rclone-$1-tray.service f
+    if grep -qs rclone-tray.py "$unit"; then
+        systemctl --user disable --now "rclone-$1-tray.service" 2>/dev/null || true
+        rm -f "$unit"
+        systemctl --user daemon-reload
+    fi
+    for f in "$UNIT_DIR"/rclone-*-tray.service; do
+        grep -qs rclone-tray.py "$f" && return 0
+    done
+    rm -rf "$TRAY_DIR"
 }
 
 setup_mirror() {
     systemctl --user disable --now "$STREAM_UNIT" 2>/dev/null || true
     rm -f "$UNIT_DIR/$STREAM_UNIT"
+    remove_tray "$REMOTE"
 
     local filters=$HOME/.config/rclone/$REMOTE-bisync-filters.txt used free
     printf '# After editing this file, run the bisync once with --resync.\n%s\n' "$BISYNC_FILTERS" > "$filters"
@@ -271,11 +359,13 @@ EOF
     systemctl --user enable --now "$MIRROR_UNIT.timer"
 }
 
-# Names of the setups that have systemd units (rclone-NAME.service, rclone-NAME-bisync.*).
+# Names of the setups that have systemd units (rclone-NAME.service, rclone-NAME-bisync.*),
+# not counting the status icons (rclone-NAME-tray.service).
 installed_names() {
     local f n
     for f in "$UNIT_DIR"/rclone-*.service "$UNIT_DIR"/rclone-*-bisync.timer; do
         [[ -e $f ]] || continue
+        grep -qs rclone-tray.py "$f" && continue
         n=${f##*/rclone-}; n=${n%.service}; n=${n%.timer}
         echo "${n%-bisync}"
     done | sort -u
@@ -331,6 +421,7 @@ uninstall() {
     fi
 
     info "Removing '$REMOTE'"
+    remove_tray "$REMOTE"
     # One unit per call: systemctl gives up on all of them when one doesn't exist.
     local u
     for u in "rclone-$REMOTE.service" "rclone-$REMOTE-bisync.timer" "rclone-$REMOTE-bisync.service"; do
@@ -378,6 +469,7 @@ main() {
             --path)          LOCAL_DIR=$2; shift 2 ;;
             --remote-path)   REMOTE_PATH=$2; shift 2 ;;
             --cache-size)    CACHE_SIZE=$2; shift 2 ;;
+            --no-tray)       TRAY=0; shift ;;
             --interval)      INTERVAL=$2; shift 2 ;;
             --client-id)     CLIENT_ID=$2; shift 2 ;;
             --client-secret) CLIENT_SECRET=$2; shift 2 ;;
@@ -454,6 +546,8 @@ main() {
     if [[ $MODE == stream ]]; then
         echo "  Status:   systemctl --user status $STREAM_UNIT"
         echo "  Log:      $LOG_DIR/$REMOTE-mount.log"
+        [[ -e $UNIT_DIR/rclone-$REMOTE-tray.service ]] \
+            && echo "  Icon:     systemctl --user status rclone-$REMOTE-tray"
     else
         echo "  Status:   systemctl --user list-timers $MIRROR_UNIT.timer"
         echo "  Sync now: systemctl --user start $MIRROR_UNIT.service"
